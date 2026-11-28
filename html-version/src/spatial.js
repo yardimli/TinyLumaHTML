@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Native processing.rs noise/detail references and pipeline/flare.rs.
+import { clamp, smooth, linear, srgb, toLab, fromLab } from './math.js';
+import { grainNoise, grainDelta } from './grain.js';
+export const luma=rgb=>.2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+const perceptual=l=>l<=1?Math.max(0,l)**(1/2.2):1+(l-1)**(1/2.2);
+function kernel(r,sigmaFactor=.85){const values=Array.from({length:r*2+1},(_,i)=>Math.exp(-((i-r)**2)/(2*(r*sigmaFactor)**2))),sum=values.reduce((a,b)=>a+b);return values.map(x=>x/sum);}
+export function gaussian(src,w,h,r,sigmaFactor=.85){const r0=Math.max(1,Math.floor(r)),frac=clamp(r-r0),half=frac<1e-4?r0:r0+1,k0=kernel(r0,sigmaFactor),k=half===r0?k0:kernel(half,sigmaFactor).map((v,i)=>v*frac+(k0[i-1]||0)*(1-frac)),tmp=new Float32Array(src.length),out=new Float32Array(src.length);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){let sum=0;for(let j=0;j<k.length;j++)sum+=src[y*w+clamp(x+j-half,0,w-1)]*k[j];tmp[y*w+x]=sum;}
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){let sum=0;for(let j=0;j<k.length;j++)sum+=tmp[clamp(y+j-half,0,h-1)*w+x]*k[j];out[y*w+x]=sum;}return out;
+}
+export function sample(base,x,y,w,h){return sampleAt(base,(x+.5)*base.w/w-.5,(y+.5)*base.h/h-.5);}
+export function sampleAt(base,fx,fy){const x0=Math.floor(fx),y0=Math.floor(fy),tx=fx-x0,ty=fy-y0,{w,h,planes}=base;return planes.map(p=>{const a=p[clamp(y0,0,h-1)*w+clamp(x0,0,w-1)],b=p[clamp(y0,0,h-1)*w+clamp(x0+1,0,w-1)],c=p[clamp(y0+1,0,h-1)*w+clamp(x0,0,w-1)],d=p[clamp(y0+1,0,h-1)*w+clamp(x0+1,0,w-1)];return(a*(1-tx)+b*tx)*(1-ty)+(c*(1-tx)+d*tx)*ty;});}
+function downsample(bytes,w,h,max,linearLight=false){const scale=Math.max(1,Math.max(w,h)/max),sw=Math.max(1,Math.round(w/scale)),sh=Math.max(1,Math.round(h/scale)),planes=Array.from({length:3},()=>new Float32Array(sw*sh));for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){const x0=Math.floor(x*w/sw),x1=Math.max(x0+1,Math.floor((x+1)*w/sw)),y0=Math.floor(y*h/sh),y1=Math.max(y0+1,Math.floor((y+1)*h/sh)),acc=[0,0,0];let n=0;for(let yy=y0;yy<y1;yy++)for(let xx=x0;xx<x1;xx++){for(let c=0;c<3;c++){const v=bytes[(yy*w+xx)*4+c]/255;acc[c]+=linearLight?linear(v):v;}n++;}for(let c=0;c<3;c++)planes[c][y*sw+x]=acc[c]/n;}return {w:sw,h:sh,planes};}
+function bilateral(planes,guide,w,h,clarity=false){const out=planes.map(()=>new Float32Array(w*h));for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,acc=planes.map(()=>0);let weight=0;for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){const j=clamp(y+dy,0,h-1)*w+clamp(x+dx,0,w-1),diff=guide[i]-guide[j],spatial=clarity?1/(1+(dx*dx+dy*dy)*.5):Math.exp(-(dx*dx+dy*dy)/2),v=spatial/(1+diff*diff*(clarity?250:40));weight+=v;planes.forEach((p,c)=>acc[c]+=p[j]*v);}out.forEach((p,c)=>p[i]=acc[c]/weight);}return out;}
+function guidedLog(guide,w,h){const p=Float32Array.from(guide,x=>Math.log2(Math.max(1e-4,x))),mean=gaussian(p,w,h,3),corr=gaussian(Float32Array.from(p,x=>x*x),w,h,3),a=new Float32Array(p.length),b=new Float32Array(p.length);for(let i=0;i<p.length;i++){const variance=Math.max(0,corr[i]-mean[i]**2);a[i]=variance/(variance+.02);b[i]=mean[i]*(1-a[i]);}const am=gaussian(a,w,h,3),bm=gaussian(b,w,h,3);return Float32Array.from(p,(v,i)=>am[i]*v+bm[i]);}
+export function detailMask(guide,w,h){const blurred=gaussian(guide,w,h,2),energy=gaussian(Float32Array.from(guide,(v,i)=>(v-blurred[i])**2),w,h,2);return Float32Array.from(energy,v=>v/(v+.002));}
+function rgbBlur(bytes,w,h,max,fraction){const b=downsample(bytes,w,h,max,true);b.planes=b.planes.map(p=>gaussian(Float32Array.from(p,srgb),b.w,b.h,Math.max(1,Math.min(b.w,b.h)*fraction)));return b;}
+function flareBlur(base,r){return {...base,planes:base.planes.map(p=>gaussian(p,base.w,base.h,r,1))};}
+export function generateFlare(bytes,w,h){const base=downsample(bytes,w,h,220,true),{w:fw,h:fh}=base;for(let i=0;i<fw*fh;i++){const k=smooth(.7,.88,luma(base.planes.map(p=>p[i])));for(const p of base.planes)p[i]*=k;}
+  const scatter=(dx,dy,steps,decay)=>{const result=base.planes.map(()=>new Float32Array(fw*fh));for(let y=0;y<fh;y++)for(let x=0;x<fw;x++){let weight=1,total=1,acc=base.planes.map(p=>p[y*fw+x]);for(let n=1;n<=steps;n++){weight*=decay;total+=weight;const sx=x-dx*n,sy=y-dy*n;if(sx>=0&&sx<fw&&sy>=0&&sy<fh)base.planes.forEach((p,c)=>acc[c]+=weight*p[sy*fw+sx]);}result.forEach((p,c)=>p[y*fw+x]=Math.max(0,acc[c]/total-base.planes[c][y*fw+x]));}return result;};
+  const star=base.planes.map(()=>new Float32Array(fw*fh));for(const [dx,dy] of [[1,0],[0,1],[1,1],[1,-1]])for(const sign of [1,-1])scatter(dx*sign,dy*sign,26,.92).forEach((p,c)=>{for(let i=0;i<p.length;i++)star[c][i]+=p[i]*2.6;});
+  const stars=flareBlur({...base,planes:star},1),streak=flareBlur({...base,planes:scatter(1,0,48,.955).map(p=>Float32Array.from(p,v=>v*2))},1),glow=flareBlur(base,Math.max(2,Math.floor(Math.min(fw,fh)/16))),out=base.planes.map(()=>new Float32Array(fw*fh));
+  for(let y=0;y<fh;y++)for(let x=0;x<fw;x++){const i=y*fw+x,ghost=[0,0,0];[.75,.4,.2,.12].forEach((s,j)=>{const u=.5+(.5-(x+.5)/fw)*s,v=.5+(.5-(y+.5)/fh)*s,k=[.95,1.15,1.25,1.05][j]*(1-smooth(.15,.6,Math.hypot((u-.5)*2,(v-.5)*2)))*.12,value=sampleAt(base,clamp(u)*(fw-1),clamp(v)*(fh-1));for(let c=0;c<3;c++)ghost[c]+=Math.max(0,value[c]-base.planes[c][i])*k;});for(let c=0;c<3;c++)out[c][i]=Math.min(1,(stars.planes[c][i]+streak.planes[c][i]*.55+Math.max(0,glow.planes[c][i]-base.planes[c][i])*.45+ghost[c]*.8)*[1.05,1,.95][c]);}
+  return {...base,planes:out};
+}
+function creative(rgb,blur,amount,halation=false){const c=rgb.map(linear),b=blur.map(linear),lum=luma(b);if(lum<=1e-5)return rgb;const pl=perceptual(lum);
+  if(!halation){const cutoff=.75+(.08-.75)*clamp(amount),fade=smooth(cutoff,cutoff+.15,pl),bloom=smooth(0,1,Math.max(0,pl-cutoff)/5.5)**.45,colors=lum>.01?b.map((v,i)=>v/lum*[1.03,1,.97][i]):[1,.99,.98],k=bloom*lum**.6*fade*Math.sqrt(smooth(0,.5,lum))*amount*3.8*(1-smooth(1,2.2,luma(c)));return c.map((v,i)=>clamp(srgb(v+colors[i]*k)));}
+  const cutoff=.85+(.1-.85)*clamp(amount);if(pl<=cutoff)return rgb;const mask=smooth(0,Math.max(.1,1.5-cutoff)*.6,pl-cutoff),blend=smooth(0,.7,mask),tint=[1,.32,.1].map((v,i)=>v+([1,.15,.03][i]-v)*blend),lumc=luma(c);return c.map((v,i)=>clamp(srgb(.5+(v+(lumc-v)*mask*.12-.5)*(1-mask*.06)+tint[i]*mask*lum*amount*2.5)));
+}
+export function spatialPass(bytes,w,h,s){const active=s.texture||s.clarity||s.structure||s.sharpen||s.noise.luma||s.noise.chroma||s.glow||s.halation||s.flare||s.grain||s.vignette;if(!active)return bytes;
+  const out=new Uint8ClampedArray(bytes),n=w*h,lum=Float32Array.from({length:n},(_,i)=>luma([bytes[i*4]/255,bytes[i*4+1]/255,bytes[i*4+2]/255]));
+  const small=downsample(bytes,w,h,1200),{w:sw,h:sh}=small,guide=Float32Array.from({length:sw*sh},(_,i)=>luma(small.planes.map(p=>p[i]))),texture=s.texture?{...small,planes:bilateral(small.planes,guide,sw,sh)}:null,mask=s.detail_masking?{...small,planes:[detailMask(guide,sw,sh)]}:null,sharp=s.sharpen?gaussian(lum,w,h,Math.max(1,Math.max(w,h)/1200)):null;
+  let noise=null,clarity=null;
+  if(s.noise.luma||s.noise.chroma){const b=downsample(bytes,w,h,1200,true),a=new Float32Array(sw*sh),bb=new Float32Array(sw*sh);for(let i=0;i<a.length;i++){const lab=toLab(...b.planes.map(p=>p[i]));a[i]=lab[1];bb[i]=lab[2];}noise={...small,planes:[gaussian(a,sw,sh,4),gaussian(bb,sw,sh,4),guidedLog(guide,sw,sh)]};}
+  if(s.clarity){const scale=Math.max(1,Math.round(8*Math.max(1,Math.max(w,h)/1200))),cw=Math.floor(w/scale)+1,ch=Math.floor(h/scale)+1,p=new Float32Array(cw*ch);for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){let acc=0;for(let dy=0;dy<scale;dy++)for(let dx=0;dx<scale;dx++)acc+=lum[Math.min(h-1,y*scale+dy)*w+Math.min(w-1,x*scale+dx)];p[y*cw+x]=acc/(scale*scale);}clarity={w:cw,h:ch,planes:bilateral([p],p,cw,ch,true),scale};}
+  const wide=s.structure||s.glow?rgbBlur(bytes,w,h,256,.037):null,hal=s.halation?rgbBlur(bytes,w,h,512,.0074):null,flare=s.flare?generateFlare(bytes,w,h):null;
+  for(let i=0;i<n;i++){const x=i%w,y=Math.floor(i/w);let rgb=[bytes[i*4]/255,bytes[i*4+1]/255,bytes[i*4+2]/255];if(noise){const g=sample(noise,x,y,w,h),threshold=.12-.1*clamp(s.noise.detail/100);if(s.noise.chroma){const lab=toLab(...rgb.map(linear)),da=lab[1]-g[0],db=lab[2]-g[1],q=Math.hypot(da,db)/threshold,mix=Math.sqrt(clamp(s.noise.chroma/100)),keep=1-mix+mix*q*q/(1+q*q);rgb=fromLab(lab[0],g[0]+da*keep,g[1]+db*keep).map(v=>clamp(srgb(v)));}if(s.noise.luma){const d=Math.log2(Math.max(1e-4,luma(rgb)))-g[2],q=Math.abs(d)/threshold,mix=Math.sqrt(clamp(s.noise.luma/100)),keep=1-mix+mix*q*q/(1+q*q),gain=2**(d*(keep-1));rgb=rgb.map(v=>clamp(v*gain));}}
+    const originalLuma=luma(rgb),detail=mask?1+s.detail_masking/100*(sample(mask,x,y,w,h)[0]-1):1;
+    if(texture){const b=sample(texture,x,y,w,h),strength=s.texture/100*2*(s.texture>0?detail:1);rgb=rgb.map((v,c)=>clamp(v+(v-b[c])*strength));}
+    if(clarity){const l=luma(rgb),b=sampleAt(clarity,x/clarity.scale,y/clarity.scale)[0],d=l-b,final=clamp(l+d/(1+Math.abs(d)*10)*s.clarity/100*(s.clarity>0?detail:1)/(1+Math.abs(d)*6));rgb=rgb.map(v=>clamp(v*final/Math.max(.001,l)));}
+    if(s.structure){const l=luma(rgb),d=l-luma(sample(wide,x,y,w,h)),final=clamp(l+d/(1+Math.abs(d)*6)*s.structure/100*(s.structure>0?detail:1)*2);if(l>.001)rgb=rgb.map(v=>clamp(v*final/l));}
+    if(sharp&&originalLuma>.001){const delta=clamp(originalLuma-sharp[i],-.12,.2)*s.sharpen/100*4*detail;rgb=rgb.map(v=>clamp(v*(originalLuma+delta)/originalLuma));}
+    if(s.glow)rgb=creative(rgb,sample(wide,x,y,w,h),s.glow/100);if(hal)rgb=creative(rgb,sample(hal,x,y,w,h),s.halation/100,true);
+    if(flare){const lin=rgb.map(linear),f=sample(flare,x,y,w,h),k=s.flare/100*(1-smooth(.7,1.8,perceptual(luma(lin))))*.65;rgb=lin.map((v,c)=>clamp(srgb(v+clamp(f[c])*k)));}
+    if(s.grain){const delta=grainDelta(grainNoise(x,y,w,h,s.grain_size,s.grain_roughness,s.grain_seed??42),s.grain/100,luma(rgb));rgb=rgb.map(v=>clamp(v+delta));}
+    if(s.vignette){const xx=(x+.5)/w*2-1,yy=(y+.5)/h*2-1,gain=1-s.vignette/100*smooth(.25,1.6,xx*xx+yy*yy)*.8;rgb=rgb.map(v=>clamp(v*gain));}
+    for(let c=0;c<3;c++)out[i*4+c]=rgb[c]*255;
+  }return out;
+}

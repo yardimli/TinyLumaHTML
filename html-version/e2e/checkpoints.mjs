@@ -1,0 +1,60 @@
+import {chromium} from '@playwright/test';
+import assert from 'node:assert/strict';
+import {readFile,mkdir} from 'node:fs/promises';
+import {defaults,processPixels} from '../src/engine.js';
+import {staticServer} from '../scripts/static-server.mjs';
+const server=staticServer('.');await new Promise(r=>server.listen(5183,'127.0.0.1',r));
+const browser=await chromium.launch({channel:'msedge',headless:true});
+try {
+  const page=await browser.newPage({viewport:{width:1500,height:1050},acceptDownloads:true}),errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.route('**/pexels-anastasia-shuraeva-8074612.jpg',route=>route.abort());
+  await page.goto('http://127.0.0.1:5183/dist/');
+  const image=Buffer.from(await page.evaluate(()=>{const c=document.createElement('canvas');c.width=240;c.height=160;const ctx=c.getContext('2d'),g=ctx.createLinearGradient(0,0,240,160);g.addColorStop(0,'#314354');g.addColorStop(1,'#b0a184');ctx.fillStyle=g;ctx.fillRect(0,0,240,160);return c.toDataURL().split(',')[1];}),'base64');
+  await page.locator('#files').setInputFiles([{name:'first.png',mimeType:'image/png',buffer:image},{name:'second.png',mimeType:'image/png',buffer:image}]);
+  const ready=async()=>{await page.waitForTimeout(120);await page.waitForFunction(()=>document.querySelector('#processingOverlay').hidden&&document.querySelector('#status').textContent.startsWith('Preview ready'));};
+  const pixels=()=>page.locator('#after').evaluate(c=>Array.from(c.getContext('2d').getImageData(0,0,c.width,c.height).data));
+  const adjust=async(id,value)=>{await page.locator('#control-'+id).evaluate((el,v)=>{el.value=v;el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'));},String(value));await ready();};
+  const save=async()=>{await page.locator('#saveCheckpoint').click();await ready();};
+  await ready();const original=await pixels();
+  await adjust('contrast',40);const first=await pixels();await save();
+  assert.equal(await page.locator('#control-contrast').inputValue(),'0');assert.deepEqual(await pixels(),first,'saving preserves pixels');
+  await adjust('exposure',1.5);const second=await pixels();
+  assert.deepEqual(second,Array.from(processPixels(Uint8ClampedArray.from(first),240,160,{...defaults(),exposure:1.5})),'edits process checkpoint output');
+  await page.locator('#compare').click();assert.deepEqual(await page.locator('#before').evaluate(c=>Array.from(c.getContext('2d').getImageData(0,0,c.width,c.height).data)),first);
+  await save();await adjust('saturation',-30);const third=await pixels();
+  assert.deepEqual(third,Array.from(processPixels(Uint8ClampedArray.from(second),240,160,{...defaults(),saturation:-30})));
+  await page.getByRole('button',{name:'Delete Checkpoint 1',exact:true}).click();await ready();
+  const rebuilt=processPixels(processPixels(Uint8ClampedArray.from(original),240,160,{...defaults(),exposure:1.5}),240,160,{...defaults(),saturation:-30});
+  assert.deepEqual(await pixels(),Array.from(rebuilt),'deleting earlier stage replays downstream stages');
+  await page.locator('#undo').click();await ready();assert.deepEqual(await pixels(),third);
+  await page.locator('#redo').click();await ready();assert.deepEqual(await pixels(),Array.from(rebuilt));
+  await page.locator('#filmstrip button').nth(1).click();await ready();assert.equal(await page.locator('#checkpointList li').count(),0);assert.deepEqual(await pixels(),original);
+  await page.locator('#filmstrip button').nth(0).click();await ready();assert.deepEqual(await pixels(),Array.from(rebuilt));
+  // Export replays the same chain, not just the active sliders.
+  const downloaded=page.waitForEvent('download');await page.locator('#export').click();const bytes=await readFile(await (await downloaded).path());
+  await page.locator('#files').setInputFiles({name:'export.png',mimeType:'image/png',buffer:bytes});await ready();assert.deepEqual(await pixels(),Array.from(rebuilt));
+  await page.locator('#filmstrip button').nth(0).click();await ready();
+  await page.locator('#rotate').click();await ready();await save();assert.deepEqual(await page.locator('#after').evaluate(c=>[c.width,c.height]),[160,240]);
+  await page.locator('#rotate').click();await ready();assert.deepEqual(await page.locator('#after').evaluate(c=>[c.width,c.height]),[240,160]);
+  await page.locator('#reset').click();await ready();assert.deepEqual(await page.locator('#after').evaluate(c=>[c.width,c.height]),[160,240],'reset preserves checkpoints');
+  await page.getByRole('button',{name:'Delete Checkpoint 3',exact:true}).click();await ready();assert.deepEqual(await page.locator('#after').evaluate(c=>[c.width,c.height]),[240,160]);
+  await page.getByRole('button',{name:'Delete Checkpoint 2',exact:true}).click();await ready();assert.deepEqual(await pixels(),original,'deleting all checkpoints returns original with neutral edits');
+  await adjust('brightness',20);await save();await page.locator('#undo').click();await ready();assert.equal(await page.locator('#checkpointList li').count(),0);assert.equal(await page.locator('#control-brightness').inputValue(),'20');
+  await page.locator('#redo').click();await ready();assert.equal(await page.locator('#checkpointList li').count(),1);
+  await mkdir('test-results',{recursive:true});await page.screenshot({path:'test-results/checkpoints.png'});
+  // A saved checkpoint must not bake in the 1400px preview cap.
+  const large=Buffer.from(await page.evaluate(()=>{const c=document.createElement('canvas');c.width=1500;c.height=900;const ctx=c.getContext('2d');ctx.fillStyle='#796b58';ctx.fillRect(0,0,1500,900);return c.toDataURL().split(',')[1];}),'base64');
+  await page.locator('#files').setInputFiles({name:'large.png',mimeType:'image/png',buffer:large});await ready();
+  await adjust('exposure',.7);await page.locator('#rotate').click();await ready();await save();
+  assert.equal(await page.locator('#after').evaluate(c=>c.height),1400);
+  await adjust('contrast',15);
+  const fullDownload=page.waitForEvent('download');await page.locator('#export').click();const fullBytes=await readFile(await (await fullDownload).path());
+  assert.equal(fullBytes.readUInt32BE(16),900);assert.equal(fullBytes.readUInt32BE(20),1500);
+  await page.locator('#files').setInputFiles({name:'full-export.png',mimeType:'image/png',buffer:fullBytes});await ready();
+  const expected=processPixels(processPixels(new Uint8ClampedArray([121,107,88,255]),1,1,{...defaults(),exposure:.7}),1,1,{...defaults(),contrast:15});
+  assert.deepEqual((await pixels()).slice(0,4),Array.from(expected),'full-resolution export applies every stage');
+  assert.deepEqual(errors,[]);
+  console.log('PASS: checkpoint pixel chaining, unchanged save, deletion/replay, undo/redo, per-image state, comparison, export, rotation, reset.');
+}finally{await browser.close();await new Promise(r=>server.close(r));}
+
